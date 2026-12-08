@@ -46,3 +46,7 @@ curl -X POST http://localhost:3005/expenses/chat -H "Content-Type: application/j
 
 - `400`: invalid or missing fields (checked before any model call).
 - `502`: AI/upstream failure or empty answer.
+
+## Test evidence
+
+[screenshots/05-expense-assistant-requests.png](screenshots/05-expense-assistant-requests.png) shows every tested request with its real HTTP status, response body and, for agents, the server `[tool]` log lines. It was rendered from output captured from the running app with real API keys, so it is not a Postman capture.
