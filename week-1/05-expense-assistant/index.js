@@ -3,6 +3,10 @@ import express from "express";
 import { ChatGoogle } from "@langchain/google";
 import { createAgent, tool } from "langchain";
 import { z } from "zod";
+import { AsyncLocalStorage } from "node:async_hooks";
+
+// Per-request permission, set by the API layer (not by the model).
+const requestContext = new AsyncLocalStorage();
 
 // Starter data: INR, one simulated month.
 const expenses = [
@@ -80,12 +84,36 @@ const tools = [
       proposedAmount: z.number().positive().optional().describe("Optional proposed new expense in INR"),
     }),
   }),
+  // Bonus: the only tool that modifies data. In-memory only, so changes reset on restart.
+  tool(
+    logged("add_expense", ({ category, amount }) => {
+      // Permission is enforced here, in application logic: the model cannot grant it.
+      if (!requestContext.getStore()?.authorized) {
+        return { added: false, error: "NOT_AUTHORIZED", message: "The user has not authorized changes. Ask them to confirm and resend the request with authorizeWrites: true." };
+      }
+      const entry = { id: Math.max(0, ...expenses.map((e) => e.id)) + 1, category: category.trim().toLowerCase(), amount };
+      expenses.push(entry);
+      return { added: true, expense: entry, note: "Stored in memory only; resets when the server restarts.", ...getBudgetStatus() };
+    }),
+    {
+      name: "add_expense",
+      description: "Record a NEW expense. Use only when the user explicitly asks to add or record an expense. Changes are in-memory and reset on restart.",
+      schema: z.object({
+        category: z.string().trim().min(1).describe("Expense category, e.g. food"),
+        amount: z.number().positive().describe("Amount in INR, must be greater than 0"),
+      }),
+    }
+  ),
 ];
 
 if (process.argv.includes("--test-tools")) {
   for (const [t, args] of [[0, {}], [1, { category: "Food" }], [1, { category: "rent" }], [2, {}], [3, {}], [3, { proposedAmount: 8000 }]]) {
     console.log(await tools[t].invoke(args));
   }
+  const add = tools[4];
+  console.log("add_expense without authorization:", await add.invoke({ category: "rent", amount: 5000 }));
+  await add.invoke({ category: "rent", amount: -5 }).catch((e) => console.log("add_expense invalid amount:", e.message.split("\n")[0]));
+  await requestContext.run({ authorized: true }, async () => console.log("add_expense authorized:", await add.invoke({ category: "Rent", amount: 5000 })));
   process.exit(0);
 }
 
@@ -104,6 +132,7 @@ const agent = createAgent({
 - For "can I spend X?" call get_budget_status with proposedAmount.
 - If a category is not found, say there is no recorded spending in that category.
 - Budgeting suggestions must be based on the actual breakdown; label them as suggestions.
+- Use add_expense only when the user explicitly asks to add or record an expense. If it returns NOT_AUTHORIZED, say nothing was saved and ask the user to confirm by resending with authorizeWrites set to true. After a successful add, mention the change is in memory only and resets when the server restarts.
 - Format amounts like "INR 13,500". Be concise.`,
 });
 
@@ -111,11 +140,14 @@ const app = express();
 app.use(express.json());
 
 app.post("/expenses/chat", async (req, res) => {
-  const { prompt } = req.body ?? {};
+  const { prompt, authorizeWrites = false } = req.body ?? {};
   if (typeof prompt !== "string" || !prompt.trim()) return res.status(400).json({ error: "prompt must be a non-empty string." });
+  if (typeof authorizeWrites !== "boolean") return res.status(400).json({ error: "authorizeWrites, if given, must be a boolean." });
 
   try {
-    const result = await agent.invoke({ messages: [{ role: "user", content: prompt.trim() }] });
+    const result = await requestContext.run({ authorized: authorizeWrites }, () =>
+      agent.invoke({ messages: [{ role: "user", content: prompt.trim() }] })
+    );
     const text = result.messages.at(-1)?.text?.trim();
     if (!text) return res.status(502).json({ error: "The AI service returned an empty answer." });
     res.json({ response: text });
